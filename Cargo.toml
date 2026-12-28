@@ -1,0 +1,21 @@
+[package]
+name = "yoake"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+# clack-finderがcrates.ioに無いので、clack一式を同じ版のgitから使う
+clack-host = { git = "https://github.com/prokopyl/clack", rev = "27ca28391b57a61bad4bb5099288a7bf9247350d", features = ["default"] }
+clack-extensions = { git = "https://github.com/prokopyl/clack", rev = "27ca28391b57a61bad4bb5099288a7bf9247350d", features = [
+    "clack-host", "audio-ports", "note-ports", "gui", "latency", "log",
+    "params", "posix-fd", "state", "thread-check", "timer",
+] }
+clack-finder = { git = "https://github.com/prokopyl/clack", rev = "27ca28391b57a61bad4bb5099288a7bf9247350d" }
+cpal = "0.18.2"
+hound = "3.5.1"
+libc = "0.2"
+midir = "0.11.2"
+rtrb = "0.3.6"
+signal-hook = "0.3"
+x11rb = "0.14.0"
