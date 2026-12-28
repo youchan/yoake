@@ -9,6 +9,7 @@ mod session;
 mod state;
 mod window;
 
+use state::Mode;
 use std::error::Error;
 use std::path::PathBuf;
 
@@ -22,6 +23,8 @@ const USAGE: &str = "\
 
 play / render のオプション:
   --fresh     保存済みの設定を読み込まない (終了時の自動保存もしない)
+              VIBE FM VSTは、復元すると無音になることがあるため、いつもこの動作になる
+  --restore   VIBE FM VSTでも設定の復元と自動保存をする
 play のオプション:
   --no-gui    プラグインの画面を開かない";
 
@@ -35,11 +38,21 @@ fn main() {
 fn run() -> Result<()> {
     let (flags, args): (Vec<String>, Vec<String>) =
         std::env::args().skip(1).partition(|a| a.starts_with("--"));
-    let mut fresh = false;
+    let mut mode = Mode::Auto;
     let mut gui = true;
     for flag in &flags {
         match flag.as_str() {
-            "--fresh" => fresh = true,
+            "--fresh" | "--restore" => {
+                let wanted = if flag == "--fresh" {
+                    Mode::Fresh
+                } else {
+                    Mode::Restore
+                };
+                if mode != Mode::Auto && mode != wanted {
+                    return Err("--fresh と --restore は同時に使えません".into());
+                }
+                mode = wanted;
+            }
             "--no-gui" => gui = false,
             "--help" => {
                 println!("{USAGE}");
@@ -55,9 +68,9 @@ fn run() -> Result<()> {
             discovery::print_list();
             Ok(())
         }
-        ["play", query] => session::play(discovery::find(query)?, fresh, gui),
+        ["play", query] => session::play(discovery::find(query)?, mode, gui),
         ["render", query, out] => {
-            render::render(discovery::find(query)?, fresh, &PathBuf::from(out))
+            render::render(discovery::find(query)?, mode, &PathBuf::from(out))
         }
         _ => {
             println!("{USAGE}");
