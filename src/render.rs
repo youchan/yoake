@@ -3,7 +3,7 @@
 use crate::audio::{Meter, Processor};
 use crate::discovery::FoundPlugin;
 use crate::session::{MIDDLE_C, describe_peak};
-use crate::state::{Mode, StateFile};
+use crate::state::StateFile;
 use crate::{Result, host, midi};
 use rtrb::RingBuffer;
 use std::path::Path;
@@ -14,9 +14,9 @@ use std::time::Duration;
 const SAMPLE_RATE: u32 = 48_000;
 const BLOCK: usize = 256;
 
-pub fn render(found: FoundPlugin, mode: Mode, out: &Path) -> Result<()> {
+pub fn render(found: FoundPlugin, fresh: bool, out: &Path) -> Result<()> {
     let mut plugin = host::instantiate(&found)?;
-    StateFile::open(&mut plugin, &found, mode)?;
+    StateFile::open(&mut plugin, &found, fresh)?;
 
     let meter = Arc::new(Meter::default());
     let (mut keys, queue) = RingBuffer::new(midi::QUEUE_LEN);

@@ -1,41 +1,11 @@
 //! プラグインの設定 (音色や読み込んだファームウェアなど) の保存と復元。
 
 use crate::Result;
-use crate::discovery::{self, FoundPlugin};
+use crate::discovery::FoundPlugin;
 use crate::host::Plugin;
 use clack_extensions::state::PluginState;
 use std::fs;
 use std::path::{Path, PathBuf};
-
-/// 設定を復元すると音が出なくなるプラグイン。指定が無ければ `--fresh` と同じ扱いにする。
-///
-/// - VIBE FM VST: 保存したミキサーの値を戻すと、PicoRuby VIBE FMのファームウェアが
-///   クラッシュして無音になる。ファームウェアが直ったら、ここから外す。
-const BROKEN_RESTORE: &[&str] = &["VIBE FM VST"];
-
-/// 保存済みの設定の扱い。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Mode {
-    /// 指定なし。`BROKEN_RESTORE` のプラグイン以外は復元する。
-    Auto,
-    /// `--fresh`: 復元も自動保存もしない。
-    Fresh,
-    /// `--restore`: どのプラグインでも復元と自動保存をする。
-    Restore,
-}
-
-impl Mode {
-    /// 復元と自動保存をしないならtrue。
-    fn is_fresh(self, name: &str, id: &str) -> bool {
-        match self {
-            Mode::Fresh => true,
-            Mode::Restore => false,
-            Mode::Auto => BROKEN_RESTORE
-                .iter()
-                .any(|broken| discovery::matches(name, id, broken)),
-        }
-    }
-}
 
 pub struct StateFile {
     path: PathBuf,
@@ -45,15 +15,7 @@ pub struct StateFile {
 
 impl StateFile {
     /// 保存済みの設定があれば復元する。
-    pub fn open(plugin: &mut Plugin, found: &FoundPlugin, mode: Mode) -> Result<Self> {
-        let fresh = mode.is_fresh(&found.name, &found.id);
-        if fresh && mode == Mode::Auto {
-            println!(
-                "注意: {} は設定を復元すると無音になることがあるため、復元も自動保存もしません \
-                 (復元するには --restore)",
-                found.name
-            );
-        }
+    pub fn open(plugin: &mut Plugin, found: &FoundPlugin, fresh: bool) -> Result<Self> {
         // 別々のプラグインが同じIDを名乗っていることがあるので、名前も含めて区別する
         let key: String = format!("{}-{}", found.name, found.id)
             .chars()
@@ -133,21 +95,4 @@ fn data_home() -> Result<PathBuf> {
                 .join(".local/share"),
         },
     )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn only_broken_plugins_start_fresh_by_default() {
-        assert!(Mode::Auto.is_fresh("VIBE FM VST", "some.id"));
-        assert!(!Mode::Auto.is_fresh("Nekobi", "studio.kx.distrho.nekobi"));
-    }
-
-    #[test]
-    fn flags_win_over_the_default() {
-        assert!(!Mode::Restore.is_fresh("VIBE FM VST", "some.id"));
-        assert!(Mode::Fresh.is_fresh("Nekobi", "studio.kx.distrho.nekobi"));
-    }
 }

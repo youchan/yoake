@@ -12,8 +12,8 @@ Rust 1.88以降が必要です。`apt`版のRustは古いことがあるので�
 ## 使い方
 
     cargo run --release -- list
-    cargo run --release -- play "VIBE FM VST"
-    cargo run --release -- render "VIBE FM VST" do.wav
+    cargo run --release -- play "VIBE FM"
+    cargo run --release -- render "VIBE FM" do.wav
 
 `play` の間、端末で次の入力ができます。
 
@@ -26,11 +26,6 @@ Rust 1.88以降が必要です。`apt`版のRustは古いことがあるので�
 
 設定は `~/.local/share/yoake/` に保存され、次回の起動時に復元されます。
 1つ前の設定は `.bak` に残ります。`--fresh` を付けると、復元も自動保存もしません。
-
-VIBE FM VSTだけは、`--fresh` を付けなくても復元と自動保存をしません。保存した設定を戻すと
-PicoRuby VIBE FMのファームウェアがクラッシュして無音になるためです。毎回、画面でファームウェアを選んでください。
-保存済みのファイルは消えません。`--restore` を付けると復元と自動保存をします。
-ファームウェアが直ったら、`state.rs` の `BROKEN_RESTORE` から外します。
 
 `yoake` というコマンドで使えるようにするには `cargo install --path .` を実行します。
 

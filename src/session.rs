@@ -2,7 +2,7 @@
 
 use crate::audio::Engine;
 use crate::discovery::FoundPlugin;
-use crate::state::{Mode, StateFile};
+use crate::state::StateFile;
 use crate::window::PluginWindow;
 use crate::{Result, host, midi};
 use std::sync::Arc;
@@ -15,7 +15,7 @@ pub const MIDDLE_C: u8 = 60;
 const NOTE_LENGTH: Duration = Duration::from_secs(1);
 const MAX_WAIT: Duration = Duration::from_millis(10);
 
-pub fn play(found: FoundPlugin, mode: Mode, gui: bool) -> Result<()> {
+pub fn play(found: FoundPlugin, fresh: bool, gui: bool) -> Result<()> {
     let quit = Arc::new(AtomicBool::new(false));
     for signal in [signal_hook::consts::SIGINT, signal_hook::consts::SIGTERM] {
         signal_hook::flag::register(signal, quit.clone())?;
@@ -24,7 +24,7 @@ pub fn play(found: FoundPlugin, mode: Mode, gui: bool) -> Result<()> {
     println!("Yoake {} - DAWの夜明けぜよ！\n", env!("CARGO_PKG_VERSION"));
     println!("プラグイン: {}  [{}]", found.name, found.id);
     let mut plugin = host::instantiate(&found)?;
-    let state = StateFile::open(&mut plugin, &found, mode)?;
+    let state = StateFile::open(&mut plugin, &found, fresh)?;
     let mut engine = Engine::start(&mut plugin)?;
 
     let mut window = None;

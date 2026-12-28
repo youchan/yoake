@@ -38,7 +38,7 @@ pub fn find(query: &str) -> Result<FoundPlugin> {
         let found: Vec<_> = group
             .iter()
             .flat_map(load_file)
-            .filter(|p| p.matches(query))
+            .filter(|p| normalize(&p.name).contains(&needle) || normalize(&p.id).contains(&needle))
             .collect();
         if !found.is_empty() {
             return pick(found, query);
@@ -86,18 +86,6 @@ fn pick(mut found: Vec<FoundPlugin>, query: &str) -> Result<FoundPlugin> {
             .into())
         }
     }
-}
-
-impl FoundPlugin {
-    /// 名前かIDに `needle` を含むか。
-    pub fn matches(&self, needle: &str) -> bool {
-        matches(&self.name, &self.id, needle)
-    }
-}
-
-pub fn matches(name: &str, id: &str, needle: &str) -> bool {
-    let needle = normalize(needle);
-    normalize(name).contains(&needle) || normalize(id).contains(&needle)
 }
 
 /// "VIBE FM VST" と "vibefmvst" を同じものとして扱う。
