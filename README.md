@@ -12,8 +12,8 @@ Rust 1.88以降が必要です。`apt`版のRustは古いことがあるので�
 ## 使い方
 
     cargo run --release -- list
-    cargo run --release -- play "VIBE FM"
-    cargo run --release -- render "VIBE FM" do.wav
+    cargo run --release -- play "VIBE FM VST"
+    cargo run --release -- render "VIBE FM VST" do.wav
 
 `play` の間、端末で次の入力ができます。
 
