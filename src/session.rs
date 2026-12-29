@@ -2,9 +2,14 @@
 
 use crate::audio::Engine;
 use crate::discovery::FoundPlugin;
+use crate::host::Plugin;
 use crate::state::StateFile;
+use crate::ui::{Command, CommandSender, Status, Ui};
 use crate::window::PluginWindow;
 use crate::{Result, host, midi};
+use std::io::Read;
+use std::os::fd::AsRawFd;
+use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::mpsc;
@@ -27,47 +32,110 @@ pub fn play(found: FoundPlugin, fresh: bool, gui: bool) -> Result<()> {
     let state = StateFile::open(&mut plugin, &found, fresh)?;
     let mut engine = Engine::start(&mut plugin)?;
 
+    let (mut wake, wake_sender) = UnixStream::pair()?;
+    wake.set_nonblocking(true)?;
+    wake_sender.set_nonblocking(true)?;
+    let (command_sender, ui_commands) = mpsc::channel();
+    let mut ui = None;
     let mut window = None;
     if gui {
-        match PluginWindow::open(&mut plugin, &found.name) {
-            Ok(Some(w)) => window = Some(w),
-            Ok(None) => println!("このプラグインには表示できる画面がありません"),
-            Err(e) => eprintln!("注意: プラグインの画面を開けません: {e}"),
+        // Yoakeの画面を先に開く。X11をスレッド対応にする初期化が、プラグインの画面より先に要るため
+        let sender = CommandSender {
+            commands: command_sender,
+            wake: wake_sender,
+        };
+        let status = Status {
+            plugin: found.name.clone(),
+            ..Default::default()
+        };
+        match Ui::start(status, sender) {
+            Ok(u) => ui = Some(u),
+            Err(e) => eprintln!("注意: Yoakeの画面を開けません: {e}"),
         }
+        window = open_window(&mut plugin, &found.name);
+    }
+    let has_window = window.is_some();
+    if let Some(ui) = &ui {
+        ui.update_status(|s| s.plugin_window = has_window.then_some(true));
+        show_devices(ui, &engine);
     }
 
     println!("\nEnter: 「ド」を鳴らす / s: 設定を保存 / r: 音声とMIDIを開き直す / q: 終了");
     let commands = read_commands();
     let mut note_off_at: Option<Instant> = None;
+    let mut note_peak = 0.0f32;
 
     let result = loop {
         if quit.load(Relaxed) {
             break Ok(());
         }
+        if ui.as_ref().is_some_and(Ui::is_closed) {
+            match ui.take().unwrap().close() {
+                Ok(()) => break Ok(()),
+                // 画面だけが落ちたときは、音を止めずに続ける
+                Err(e) => eprintln!("注意: Yoakeの画面が閉じました: {e}"),
+            }
+        }
+
+        let peak = engine.meter.take_peak();
+        note_peak = note_peak.max(peak);
+        if let Some(ui) = &ui {
+            ui.show_peak(peak);
+        }
+
+        let mut save = false;
         while let Ok(command) = commands.try_recv() {
             match command.trim() {
                 "" => {
                     if note_off_at.is_some() {
                         engine.send(midi::note_off(MIDDLE_C));
                     }
-                    engine.meter.take_peak();
+                    note_peak = 0.0;
                     engine.send(midi::note_on(MIDDLE_C));
                     note_off_at = Some(Instant::now() + NOTE_LENGTH);
                 }
-                "s" => {
-                    if let Err(e) = state.save(&mut plugin) {
-                        eprintln!("注意: 設定を保存できません: {e}");
-                    }
-                }
-                "r" => plugin.access_shared_handler(|s| s.restart_requested.store(true, Relaxed)),
+                "s" => save = true,
+                "r" => request_restart(&plugin),
                 "q" => quit.store(true, Relaxed),
                 other => println!("「{other}」というコマンドはありません"),
             }
         }
+        // 合図を読み捨ててから受け取る。逆にすると、間に届いた操作に気づくのが遅れる
+        while wake.read(&mut [0; 64]).is_ok_and(|n| n > 0) {}
+        while let Ok(command) = ui_commands.try_recv() {
+            match command {
+                Command::NoteOn(key) => engine.send(midi::note_on(key)),
+                Command::NoteOff(key) => engine.send(midi::note_off(key)),
+                Command::Save => save = true,
+                Command::Restart => request_restart(&plugin),
+                Command::TogglePluginWindow => {
+                    match window.take() {
+                        Some(w) => w.close(&mut plugin),
+                        None => window = open_window(&mut plugin, &found.name),
+                    }
+                    if let Some(ui) = &ui {
+                        ui.update_status(|s| s.plugin_window = Some(window.is_some()));
+                    }
+                }
+            }
+        }
+        if save {
+            let message = match state.save(&mut plugin) {
+                Ok(()) => "設定を保存しました".into(),
+                Err(e) => {
+                    eprintln!("注意: 設定を保存できません: {e}");
+                    format!("設定を保存できません: {e}")
+                }
+            };
+            if let Some(ui) = &ui {
+                ui.update_status(|s| s.message = message);
+            }
+        }
+
         if note_off_at.is_some_and(|t| Instant::now() >= t) {
             note_off_at = None;
             engine.send(midi::note_off(MIDDLE_C));
-            println!("ド: {}", describe_peak(engine.meter.take_peak()));
+            println!("ド: {}", describe_peak(note_peak));
         }
         if engine.meter.failed.swap(false, Relaxed) {
             break Err("プラグインの音声処理が失敗しました".into());
@@ -79,33 +147,75 @@ pub fn play(found: FoundPlugin, fresh: bool, gui: bool) -> Result<()> {
                 Ok(engine) => engine,
                 Err(e) => {
                     state.save_on_exit(&mut plugin);
-                    if let Some(w) = window {
-                        w.close(&mut plugin);
-                    }
+                    close_windows(window, ui, &mut plugin);
                     return Err(e);
                 }
             };
+            if let Some(ui) = &ui {
+                show_devices(ui, &engine);
+            }
         }
-        host::pump(
-            &mut plugin,
-            window.as_ref().and_then(PluginWindow::fd),
-            MAX_WAIT,
-        );
+
+        let fds: Vec<_> = window
+            .as_ref()
+            .and_then(PluginWindow::fd)
+            .into_iter()
+            .chain(ui.as_ref().map(|_| wake.as_raw_fd()))
+            .collect();
+        host::pump(&mut plugin, &fds, MAX_WAIT);
+
         if let Some(w) = &mut window {
             match w.update(&mut plugin) {
                 Ok(true) => {}
-                Ok(false) => break Ok(()),
+                Ok(false) => {
+                    // Yoakeの画面が残っていれば、プラグインの画面だけを閉じる
+                    let Some(ui) = &ui else { break Ok(()) };
+                    window.take().unwrap().close(&mut plugin);
+                    ui.update_status(|s| s.plugin_window = Some(false));
+                }
                 Err(e) => break Err(e),
             }
         }
     };
 
     state.save_on_exit(&mut plugin);
-    if let Some(w) = window {
-        w.close(&mut plugin);
-    }
+    close_windows(window, ui, &mut plugin);
     engine.stop(&mut plugin);
     result
+}
+
+fn open_window(plugin: &mut Plugin, title: &str) -> Option<PluginWindow> {
+    // 前の画面からの依頼が残っていると、開いた直後に閉じてしまう
+    plugin.access_shared_handler(|s| {
+        s.gui_closed.store(false, Relaxed);
+        s.take_resize();
+    });
+    match PluginWindow::open(plugin, title) {
+        Ok(None) => println!("このプラグインには表示できる画面がありません"),
+        Ok(window) => return window,
+        Err(e) => eprintln!("注意: プラグインの画面を開けません: {e}"),
+    }
+    None
+}
+
+fn close_windows(window: Option<PluginWindow>, ui: Option<Ui>, plugin: &mut Plugin) {
+    if let Some(w) = window {
+        w.close(plugin);
+    }
+    if let Some(ui) = ui {
+        let _ = ui.close();
+    }
+}
+
+fn request_restart(plugin: &Plugin) {
+    plugin.access_shared_handler(|s| s.restart_requested.store(true, Relaxed));
+}
+
+fn show_devices(ui: &Ui, engine: &Engine) {
+    ui.update_status(|s| {
+        s.audio = engine.output.clone();
+        s.midi = engine.midi_names().to_vec();
+    });
 }
 
 /// 端末からの入力を別スレッドで読む。

@@ -37,7 +37,7 @@ pub fn render(found: FoundPlugin, fresh: bool, out: &Path) -> Result<()> {
         samples
     });
     while !worker.is_finished() {
-        host::pump(&mut plugin, None, Duration::from_millis(5));
+        host::pump(&mut plugin, &[], Duration::from_millis(5));
     }
     let samples = worker.join().map_err(|_| "音の処理中に異常終了しました")?;
     plugin.try_deactivate()?;

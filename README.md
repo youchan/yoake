@@ -7,7 +7,7 @@
     sudo apt install build-essential pkg-config libasound2-dev
     curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh   # Rustがまだ無い場合
 
-Rust 1.88以降が必要です。`apt`版のRustは古いことがあるので、rustupをおすすめします。
+Rust 1.95以降が必要です。`apt`版のRustは古いことがあるので、rustupをおすすめします (更新は `rustup update`)。
 
 ## 使い方
 
@@ -15,14 +15,23 @@ Rust 1.88以降が必要です。`apt`版のRustは古いことがあるので�
     cargo run --release -- play "VIBE FM VST"
     cargo run --release -- render "VIBE FM VST" do.wav
 
-`play` の間、端末で次の入力ができます。
+`play` で、Yoakeの画面とプラグインの画面が開きます。Yoakeの画面でできること:
+
+- 鍵盤をマウスかパソコンのキーで弾く (A S D F…が白鍵、W E T Y U…が黒鍵、Z / X で1オクターブ移動)
+- 音量の確認
+- プラグインの画面の開け閉め、設定の保存、音声とMIDIの開き直し
+
+パソコンのキーで弾けるのは、Yoakeの画面が選ばれているときだけです。
+Yoakeの画面を閉じると終了します。プラグインの画面だけを閉じても、音は鳴り続けます。
+
+端末でも次の入力ができます。
 
 | 入力 | 動作 |
 |---|---|
 | Enter | 「ド」を1秒鳴らし、最大音量を表示 |
 | s | プラグインの設定を保存 |
 | r | 音声とMIDIを開き直す (MIDIキーボードを後からつないだとき) |
-| q / Ctrl+C / 窓を閉じる | 設定を保存して終了 |
+| q / Ctrl+C / Yoakeの画面を閉じる | 設定を保存して終了 |
 
 設定は `~/.local/share/yoake/` に保存され、次回の起動時に復元されます。
 1つ前の設定は `.bak` に残ります。`--fresh` を付けると、復元も自動保存もしません。
@@ -40,6 +49,7 @@ Rust 1.88以降が必要です。`apt`版のRustは古いことがあるので�
 | `audio.rs` | 音のスレッドと音声デバイス |
 | `midi.rs` | MIDI入力 |
 | `window.rs` | プラグインの画面を載せるX11の窓 |
+| `ui.rs` | Yoake本体の画面 (egui) |
 | `state.rs` | 設定の保存と復元 |
 | `session.rs` | `play` のメインループ |
 | `render.rs` | WAVへの書き出し |
