@@ -16,7 +16,9 @@ use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 
 x11rb::atom_manager! {
-    Atoms: AtomsCookie { WM_PROTOCOLS, WM_DELETE_WINDOW, _NET_WM_NAME, UTF8_STRING, }
+    Atoms: AtomsCookie {
+        WM_PROTOCOLS, WM_DELETE_WINDOW, _NET_WM_NAME, UTF8_STRING, _XEMBED, _XEMBED_INFO,
+    }
 }
 
 pub struct PluginWindow {
@@ -28,9 +30,24 @@ pub struct PluginWindow {
 struct Parent {
     connection: RustConnection,
     window: Window,
-    delete_window: Atom,
+    atoms: Atoms,
     resizable: bool,
     size: GuiSize,
+    /// XEMBEDで埋め込まれた子の窓。
+    embedded: Option<Window>,
+    focused: bool,
+}
+
+/// XEMBEDの決まりで使う番号。
+mod xembed {
+    pub const EMBEDDED_NOTIFY: u32 = 0;
+    pub const WINDOW_ACTIVATE: u32 = 1;
+    pub const WINDOW_DEACTIVATE: u32 = 2;
+    pub const REQUEST_FOCUS: u32 = 3;
+    pub const FOCUS_IN: u32 = 4;
+    pub const FOCUS_OUT: u32 = 5;
+    /// `_XEMBED_INFO` のうち、子が表示を望んでいることを表すビット。
+    pub const MAPPED: u32 = 1;
 }
 
 impl PluginWindow {
@@ -105,7 +122,10 @@ impl PluginWindow {
         let mut dragged_to = None;
         while let Some(event) = parent.connection.poll_for_event()? {
             match event {
-                Event::ClientMessage(e) if e.data.as_data32()[0] == parent.delete_window => {
+                Event::ClientMessage(e)
+                    if e.type_ == parent.atoms.WM_PROTOCOLS
+                        && e.data.as_data32()[0] == parent.atoms.WM_DELETE_WINDOW =>
+                {
                     return Ok(false);
                 }
                 Event::ConfigureNotify(e) if e.window == parent.window => {
@@ -114,7 +134,7 @@ impl PluginWindow {
                         height: e.height as u32,
                     });
                 }
-                _ => {}
+                event => parent.handle_embedding(event)?,
             }
         }
         if let Some(size) = dragged_to.filter(|s| parent.resizable && *s != parent.size) {
@@ -124,6 +144,7 @@ impl PluginWindow {
             if self.gui.set_size(&handle, fitted).is_ok() && fitted != size {
                 parent.set_size(fitted)?;
             }
+            parent.fit_embedded()?;
         }
         Ok(true)
     }
@@ -156,7 +177,13 @@ impl Parent {
             screen.root_visual,
             &CreateWindowAux::new()
                 .background_pixel(screen.black_pixel)
-                .event_mask(EventMask::STRUCTURE_NOTIFY),
+                .event_mask(
+                    EventMask::STRUCTURE_NOTIFY
+                        | EventMask::SUBSTRUCTURE_NOTIFY
+                        | EventMask::FOCUS_CHANGE
+                        | EventMask::KEY_PRESS
+                        | EventMask::KEY_RELEASE,
+                ),
         )?;
         let atoms = Atoms::new(&connection)?.reply()?;
         connection.change_property32(
@@ -175,9 +202,11 @@ impl Parent {
         )?;
         let parent = Self {
             window,
-            delete_window: atoms.WM_DELETE_WINDOW,
+            atoms,
             resizable,
             size,
+            embedded: None,
+            focused: false,
             connection,
         };
         parent.write_size_hints()?;
@@ -206,9 +235,129 @@ impl Parent {
             self.window,
             &ConfigureWindowAux::new().width(width).height(height),
         )?;
+        self.fit_embedded()
+    }
+
+    /// GTKなどの画面は、XEMBEDの決まりに従って、載せる側が子の窓を表示し、大きさを合わせ、
+    /// キー入力を渡す必要がある。自分で表示する普通の子の窓には何もしない。
+    fn handle_embedding(&mut self, event: Event) -> Result<()> {
+        match event {
+            Event::CreateNotify(e) if e.parent == self.window => self.watch_child(e.window)?,
+            Event::ReparentNotify(e) if e.parent == self.window => self.watch_child(e.window)?,
+            Event::ReparentNotify(e) if self.embedded == Some(e.window) => self.embedded = None,
+            Event::DestroyNotify(e) if self.embedded == Some(e.window) => self.embedded = None,
+            Event::PropertyNotify(e) if e.atom == self.atoms._XEMBED_INFO => {
+                self.embed(e.window)?;
+            }
+            Event::ClientMessage(e)
+                if e.type_ == self.atoms._XEMBED
+                    && e.data.as_data32()[1] == xembed::REQUEST_FOCUS
+                    && self.focused =>
+            {
+                self.send_xembed(xembed::FOCUS_IN, 0)?;
+            }
+            Event::FocusIn(e) if is_real_focus_change(&e) => {
+                self.focused = true;
+                self.send_xembed(xembed::WINDOW_ACTIVATE, 0)?;
+                self.send_xembed(xembed::FOCUS_IN, 0)?;
+            }
+            Event::FocusOut(e) if is_real_focus_change(&e) => {
+                self.focused = false;
+                self.send_xembed(xembed::FOCUS_OUT, 0)?;
+                self.send_xembed(xembed::WINDOW_DEACTIVATE, 0)?;
+            }
+            Event::KeyPress(e) | Event::KeyRelease(e) if e.event == self.window => {
+                if let Some(child) = self.embedded {
+                    let forwarded = KeyPressEvent { event: child, ..e };
+                    self.connection
+                        .send_event(false, child, EventMask::NO_EVENT, forwarded)?;
+                }
+            }
+            _ => {}
+        }
         self.connection.flush()?;
         Ok(())
     }
+
+    fn watch_child(&mut self, child: Window) -> Result<()> {
+        // `_XEMBED_INFO` は後から付いたり変わったりするので、変化も見張る
+        self.connection.change_window_attributes(
+            child,
+            &ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE),
+        )?;
+        self.embed(child)
+    }
+
+    /// 子がXEMBEDに対応していれば載せ、望みどおりに表示するか隠す。
+    fn embed(&mut self, child: Window) -> Result<()> {
+        let info = self.atoms._XEMBED_INFO;
+        let reply = self
+            .connection
+            .get_property(false, child, info, AtomEnum::ANY, 0, 2)?
+            .reply();
+        // 確かめる前に子が消えていることもある
+        let Ok(reply) = reply else { return Ok(()) };
+        let Some([version, flags]) = reply
+            .value32()
+            .and_then(|v| <[u32; 2]>::try_from(v.collect::<Vec<_>>()).ok())
+        else {
+            return Ok(());
+        };
+        if self.embedded != Some(child) {
+            self.embedded = Some(child);
+            self.fit_embedded()?;
+            self.send_xembed(xembed::EMBEDDED_NOTIFY, version.min(1))?;
+            if self.focused {
+                self.send_xembed(xembed::WINDOW_ACTIVATE, 0)?;
+                self.send_xembed(xembed::FOCUS_IN, 0)?;
+            }
+        }
+        if flags & xembed::MAPPED != 0 {
+            self.connection.map_window(child)?;
+        } else {
+            self.connection.unmap_window(child)?;
+        }
+        Ok(())
+    }
+
+    /// 子の窓を親と同じ大きさにする。
+    fn fit_embedded(&self) -> Result<()> {
+        if let Some(child) = self.embedded {
+            let size = ConfigureWindowAux::new()
+                .x(0)
+                .y(0)
+                .width(clamp(self.size.width) as u32)
+                .height(clamp(self.size.height) as u32);
+            self.connection.configure_window(child, &size)?;
+        }
+        self.connection.flush()?;
+        Ok(())
+    }
+
+    fn send_xembed(&self, message: u32, version: u32) -> Result<()> {
+        let Some(child) = self.embedded else {
+            return Ok(());
+        };
+        let parent = if message == xembed::EMBEDDED_NOTIFY {
+            self.window
+        } else {
+            0
+        };
+        let data = [x11rb::CURRENT_TIME, message, 0, parent, version];
+        let event = ClientMessageEvent::new(32, child, self.atoms._XEMBED, data);
+        self.connection
+            .send_event(false, child, EventMask::NO_EVENT, event)?;
+        Ok(())
+    }
+}
+
+/// 子の窓との間の移動や、一時的なキー入力の横取りは数えない。
+fn is_real_focus_change(e: &FocusInEvent) -> bool {
+    matches!(e.mode, NotifyMode::NORMAL | NotifyMode::WHILE_GRABBED)
+        && !matches!(
+            e.detail,
+            NotifyDetail::INFERIOR | NotifyDetail::POINTER | NotifyDetail::POINTER_ROOT
+        )
 }
 
 fn clamp(length: u32) -> u16 {
