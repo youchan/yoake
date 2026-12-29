@@ -281,9 +281,11 @@ fn push_event(events: &mut EventBuffer, port: NotePort, message: Message) {
 /// 音声デバイスとMIDI入力を動かし続けるもの。
 pub struct Engine {
     stream: cpal::Stream,
-    _midi: midi::Inputs,
+    midi: midi::Inputs,
     keys: Producer<Message>,
     pub meter: Arc<Meter>,
+    /// 音声出力の説明。
+    pub output: String,
 }
 
 impl Engine {
@@ -306,10 +308,7 @@ impl Engine {
         let engine = result.inspect_err(|_| {
             let _ = plugin.try_deactivate();
         })?;
-        println!(
-            "音声出力: {device} ({} Hz, {} ch)",
-            config.sample_rate, config.channels
-        );
+        println!("音声出力: {}", engine.output);
         Ok(engine)
     }
 
@@ -336,10 +335,18 @@ impl Engine {
         stream.play()?;
         Ok(Self {
             stream,
-            _midi: midi,
+            midi,
             keys,
             meter,
+            output: format!(
+                "{device} ({} Hz, {} ch)",
+                config.sample_rate, config.channels
+            ),
         })
+    }
+
+    pub fn midi_names(&self) -> &[String] {
+        &self.midi.names
     }
 
     pub fn send(&mut self, message: Message) {

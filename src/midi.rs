@@ -10,12 +10,14 @@ pub const QUEUE_LEN: usize = 256;
 /// 開いているMIDI入力。捨てると接続が閉じる。
 pub struct Inputs {
     _connections: Vec<MidiInputConnection<()>>,
+    pub names: Vec<String>,
 }
 
 /// つながっている全MIDI入力を開く。1つも無くても、開けなくてもエラーにはしない。
 pub fn open_all() -> (Inputs, Vec<Consumer<Message>>) {
     let mut connections = Vec::new();
     let mut queues = Vec::new();
+    let mut names = Vec::new();
 
     let ports = match MidiInput::new("yoake") {
         Ok(input) => input.ports(),
@@ -46,6 +48,7 @@ pub fn open_all() -> (Inputs, Vec<Consumer<Message>>) {
                 println!("MIDI入力: {name}");
                 connections.push(connection);
                 queues.push(rx);
+                names.push(name);
             }
             Err(e) => eprintln!("注意: MIDI入力 {name} を開けません: {e}"),
         }
@@ -56,6 +59,7 @@ pub fn open_all() -> (Inputs, Vec<Consumer<Message>>) {
     (
         Inputs {
             _connections: connections,
+            names,
         },
         queues,
     )

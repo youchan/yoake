@@ -251,9 +251,9 @@ impl HostLatencyImpl for MainThread {
 
 /// 溜まっている依頼を片付け、イベントかタイマーが来るまで最大 `max_wait` だけ待つ。
 ///
-/// `extra_fd` はホスト自身の窓の接続。プラグインの画面は、ここでのタイマーと
+/// `extra_fds` はホスト自身の窓の接続と、画面のスレッドからの合図。プラグインの画面は、ここでのタイマーと
 /// ファイルディスクリプタの通知を使って動く。
-pub fn pump(plugin: &mut Plugin, extra_fd: Option<RawFd>, max_wait: Duration) {
+pub fn pump(plugin: &mut Plugin, extra_fds: &[RawFd], max_wait: Duration) {
     if plugin.access_shared_handler(|s| s.callback_requested.swap(false, Relaxed)) {
         plugin.call_on_main_thread_callback();
     }
@@ -302,7 +302,7 @@ pub fn pump(plugin: &mut Plugin, extra_fd: Option<RawFd>, max_wait: Duration) {
                 revents: 0,
             }
         })
-        .chain(extra_fd.map(|fd| libc::pollfd {
+        .chain(extra_fds.iter().map(|&fd| libc::pollfd {
             fd,
             events: libc::POLLIN,
             revents: 0,

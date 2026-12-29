@@ -7,6 +7,7 @@ mod midi;
 mod render;
 mod session;
 mod state;
+mod ui;
 mod window;
 
 use std::error::Error;
@@ -23,7 +24,7 @@ const USAGE: &str = "\
 play / render のオプション:
   --fresh     保存済みの設定を読み込まない (終了時の自動保存もしない)
 play のオプション:
-  --no-gui    プラグインの画面を開かない";
+  --no-gui    Yoakeとプラグインの画面を開かない";
 
 fn main() {
     if let Err(e) = run() {
