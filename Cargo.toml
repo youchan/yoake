@@ -12,7 +12,7 @@ clack-extensions = { git = "https://github.com/prokopyl/clack", rev = "27ca28391
     "params", "posix-fd", "state", "thread-check", "timer",
 ] }
 clack-finder = { git = "https://github.com/prokopyl/clack", rev = "27ca28391b57a61bad4bb5099288a7bf9247350d" }
-cpal = "0.18.2"
+cpal = { version = "0.18.2", features = ["pulseaudio"] }
 hound = "3.5.1"
 libc = "0.2"
 midir = "0.11.2"
