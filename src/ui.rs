@@ -23,6 +23,8 @@ pub enum Command {
     NoteOn(u8),
     NoteOff(u8),
     TogglePluginWindow,
+    /// 使うマイクのID。Noneなら使わない。
+    SetMic(Option<String>),
     Save,
     Restart,
 }
@@ -47,6 +49,12 @@ pub struct Status {
     pub plugin: String,
     pub audio: String,
     pub midi: Vec<String>,
+    /// プラグインが音声入力を持つか。
+    pub has_input: bool,
+    /// 選べるマイクのIDと名前。
+    pub mics: Vec<(String, String)>,
+    /// 使っているマイクのID。
+    pub mic: Option<String>,
     /// プラグインの画面が開いているか。画面を持たないプラグインではNone。
     pub plugin_window: Option<bool>,
     /// 最後に起きたこと。
@@ -58,6 +66,7 @@ struct Shared {
     status: Mutex<Status>,
     /// 前回の描画からの最大音量。0以上のf32はビット列のままでも大小が保たれる。
     peak: AtomicU32,
+    mic_peak: AtomicU32,
 }
 
 /// メインループ側から見た画面。
@@ -80,7 +89,8 @@ impl Ui {
             sender,
             keys: Keys::default(),
             base: FIRST_BASE,
-            level: 0.0,
+            level: Level::default(),
+            mic_level: Level::default(),
             drawn_at: Instant::now(),
         };
         let thread = std::thread::Builder::new()
@@ -109,6 +119,14 @@ impl Ui {
         if peak > from_db(METER_FLOOR) {
             self.shared.peak.fetch_max(peak.to_bits(), Relaxed);
             self.ctx.request_repaint();
+        }
+    }
+
+    pub fn show_mic_peak(&self, peak: f32) {
+        if peak > from_db(METER_FLOOR) {
+            self.shared.mic_peak.fetch_max(peak.to_bits(), Relaxed);
+            // 部屋の物音でも動き続けるので、描き直しは控えめにする
+            self.ctx.request_repaint_after(Duration::from_millis(50));
         }
     }
 
@@ -141,8 +159,8 @@ fn run_window(app: App, ready: mpsc::Sender<egui::Context>) -> std::result::Resu
         viewport: egui::ViewportBuilder::default()
             .with_title("Yoake")
             .with_app_id("yoake")
-            .with_inner_size([760.0, 340.0])
-            .with_min_inner_size([560.0, 300.0]),
+            .with_inner_size([760.0, 380.0])
+            .with_min_inner_size([600.0, 340.0]),
         event_loop_builder: Some(Box::new(|builder| {
             // メインスレッドはプラグインが使うので、別スレッドで動かす
             builder.with_x11().with_any_thread(true);
@@ -303,6 +321,7 @@ const MAX_BASE: u8 = 96;
 /// 画面の鍵盤は、`base` の1オクターブ下から3オクターブと1音。
 const OCTAVES: u8 = 3;
 
+const ROW_HEIGHT: f32 = 28.0;
 const METER_FLOOR: f32 = -60.0;
 /// メーターが下がる速さ (dB/秒)。
 const METER_FALL: f32 = 40.0;
@@ -313,8 +332,42 @@ struct App {
     keys: Keys,
     /// Aキーで鳴る音。
     base: u8,
-    level: f32,
+    level: Level,
+    mic_level: Level,
     drawn_at: Instant,
+}
+
+/// 音量のメーター。
+#[derive(Default)]
+struct Level(f32);
+
+impl Level {
+    /// `peak` に届いた最大音量を取り出して描く。`elapsed` は前の描画からの秒数。
+    fn show(&mut self, ui: &mut egui::Ui, peak: &AtomicU32, elapsed: f32) {
+        let peak = f32::from_bits(peak.swap(0, Relaxed));
+        self.0 = peak.max(self.0 * from_db(-METER_FALL * elapsed));
+        if self.0 <= from_db(METER_FLOOR) {
+            self.0 = 0.0;
+        } else {
+            ui.ctx().request_repaint_after(Duration::from_millis(33));
+        }
+
+        let text_width = 70.0;
+        let width = (ui.available_width() - text_width).max(0.0);
+        let (rect, _) = ui.allocate_exact_size(vec2(width, 14.0), Sense::hover());
+        let db = 20.0 * self.0.max(1e-9).log10();
+        let filled = ((db - METER_FLOOR) / -METER_FLOOR).clamp(0.0, 1.0);
+        let bar = Rect::from_min_size(rect.min, vec2(rect.width() * filled, rect.height()));
+        let color = if db > -1.0 { DANGER } else { DAWN };
+        let painter = ui.painter();
+        painter.rect_filled(rect, 4.0, Color32::from_black_alpha(110));
+        painter.rect_filled(bar, 4.0, color);
+        ui.label(if self.0 > 0.0 {
+            format!("{db:.0} dB")
+        } else {
+            "無音".into()
+        });
+    }
 }
 
 impl eframe::App for App {
@@ -329,7 +382,7 @@ impl eframe::App for App {
             });
         egui::CentralPanel::default().show(ui, |ui| {
             self.header(ui, &status);
-            self.meter(ui);
+            self.meters(ui, &status);
             ui.label(RichText::new(&status.message).weak());
         });
     }
@@ -373,36 +426,54 @@ impl App {
         ui.label(format!("MIDI入力: {midi}"));
     }
 
-    fn meter(&mut self, ui: &mut egui::Ui) {
+    fn meters(&mut self, ui: &mut egui::Ui, status: &Status) {
         let elapsed = self.drawn_at.elapsed().as_secs_f32();
         self.drawn_at = Instant::now();
-        let peak = f32::from_bits(self.shared.peak.swap(0, Relaxed));
-        let fallen = self.level * from_db(-METER_FALL * elapsed);
-        self.level = peak.max(fallen);
-        if self.level <= from_db(METER_FLOOR) {
-            self.level = 0.0;
-        } else {
-            ui.ctx().request_repaint_after(Duration::from_millis(33));
-        }
-
+        ui.horizontal(|ui| {
+            // 高さの違う部品と並べても、文字が上に寄らないようにする
+            ui.set_min_height(ROW_HEIGHT);
+            ui.label("マイク");
+            self.mic_picker(ui, status);
+            if status.mic.is_some() {
+                self.mic_level.show(ui, &self.shared.mic_peak, elapsed);
+            }
+        });
         ui.horizontal(|ui| {
             ui.label("音量");
-            let text_width = 70.0;
-            let width = ui.available_width() - text_width;
-            let (rect, _) = ui.allocate_exact_size(vec2(width, 14.0), Sense::hover());
-            let db = 20.0 * self.level.max(1e-9).log10();
-            let filled = ((db - METER_FLOOR) / -METER_FLOOR).clamp(0.0, 1.0);
-            let bar = Rect::from_min_size(rect.min, vec2(rect.width() * filled, rect.height()));
-            let color = if db > -1.0 { DANGER } else { DAWN };
-            let painter = ui.painter();
-            painter.rect_filled(rect, 4.0, Color32::from_black_alpha(110));
-            painter.rect_filled(bar, 4.0, color);
-            ui.label(if self.level > 0.0 {
-                format!("{db:.0} dB")
-            } else {
-                "無音".into()
-            });
+            self.level.show(ui, &self.shared.peak, elapsed);
         });
+    }
+
+    fn mic_picker(&self, ui: &mut egui::Ui, status: &Status) {
+        if !status.has_input {
+            ui.label(RichText::new("このプラグインには音声入力がありません").weak());
+            return;
+        }
+        if status.mics.is_empty() {
+            ui.label(RichText::new("なし (つないでから「音声とMIDIを開き直す」)").weak());
+            return;
+        }
+        let current = status.mic.as_ref();
+        let name = status.mics.iter().find(|(id, _)| Some(id) == current);
+        egui::ComboBox::from_id_salt("mic")
+            .width(240.0)
+            .truncate()
+            .selected_text(name.map_or("使わない", |(_, name)| name))
+            .show_ui(ui, |ui| {
+                let off = ui.selectable_label(current.is_none(), "使わない");
+                if off.clicked() && current.is_some() {
+                    self.sender.send(Command::SetMic(None));
+                }
+                for (id, name) in &status.mics {
+                    let on = Some(id) == current;
+                    if ui.selectable_label(on, name).clicked() && !on {
+                        self.sender.send(Command::SetMic(Some(id.clone())));
+                    }
+                }
+            });
+        if current.is_none() {
+            ui.label(RichText::new("使うときはヘッドホンで (音が回るのを防ぐため)").weak());
+        }
     }
 
     fn octave_row(&mut self, ui: &mut egui::Ui) {

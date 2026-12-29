@@ -6,7 +6,7 @@ use crate::host::Plugin;
 use crate::state::StateFile;
 use crate::ui::{Command, CommandSender, Status, Ui};
 use crate::window::PluginWindow;
-use crate::{Result, host, midi};
+use crate::{Result, host, mic, midi};
 use std::io::Read;
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
@@ -31,6 +31,8 @@ pub fn play(found: FoundPlugin, fresh: bool, gui: bool) -> Result<()> {
     let mut plugin = host::instantiate(&found)?;
     let state = StateFile::open(&mut plugin, &found, fresh)?;
     let mut engine = Engine::start(&mut plugin)?;
+
+    let mut inputs = mic::list();
 
     let (mut wake, wake_sender) = UnixStream::pair()?;
     wake.set_nonblocking(true)?;
@@ -57,10 +59,12 @@ pub fn play(found: FoundPlugin, fresh: bool, gui: bool) -> Result<()> {
     let has_window = window.is_some();
     if let Some(ui) = &ui {
         ui.update_status(|s| s.plugin_window = has_window.then_some(true));
-        show_devices(ui, &engine);
+        show_devices(ui, &engine, &inputs);
     }
 
-    println!("\nEnter: 「ド」を鳴らす / s: 設定を保存 / r: 音声とMIDIを開き直す / q: 終了");
+    println!(
+        "\nEnter: 「ド」を鳴らす / m: マイクのオン・オフ / s: 設定を保存 / r: 音声とMIDIを開き直す / q: 終了"
+    );
     let commands = read_commands();
     let mut note_off_at: Option<Instant> = None;
     let mut note_peak = 0.0f32;
@@ -81,9 +85,12 @@ pub fn play(found: FoundPlugin, fresh: bool, gui: bool) -> Result<()> {
         note_peak = note_peak.max(peak);
         if let Some(ui) = &ui {
             ui.show_peak(peak);
+            ui.show_mic_peak(engine.meter.take_mic_peak());
         }
 
         let mut save = false;
+        // 外側のNoneは変更なし、内側のNoneはマイクを使わない
+        let mut new_mic: Option<Option<String>> = None;
         while let Ok(command) = commands.try_recv() {
             match command.trim() {
                 "" => {
@@ -94,6 +101,11 @@ pub fn play(found: FoundPlugin, fresh: bool, gui: bool) -> Result<()> {
                     engine.send(midi::note_on(MIDDLE_C));
                     note_off_at = Some(Instant::now() + NOTE_LENGTH);
                 }
+                "m" if engine.mic().is_some() => new_mic = Some(None),
+                "m" => match inputs.first() {
+                    Some(input) => new_mic = Some(Some(input.id.clone())),
+                    None => println!("マイクが見つかりません (つないでから r を入力してください)"),
+                },
                 "s" => save = true,
                 "r" => request_restart(&plugin),
                 "q" => quit.store(true, Relaxed),
@@ -106,6 +118,7 @@ pub fn play(found: FoundPlugin, fresh: bool, gui: bool) -> Result<()> {
             match command {
                 Command::NoteOn(key) => engine.send(midi::note_on(key)),
                 Command::NoteOff(key) => engine.send(midi::note_off(key)),
+                Command::SetMic(id) => new_mic = Some(id),
                 Command::Save => save = true,
                 Command::Restart => request_restart(&plugin),
                 Command::TogglePluginWindow => {
@@ -132,6 +145,24 @@ pub fn play(found: FoundPlugin, fresh: bool, gui: bool) -> Result<()> {
             }
         }
 
+        if let Some(id) = new_mic {
+            let message = change_mic(&mut engine, &inputs, id.as_deref());
+            println!("{message}");
+            if let Some(ui) = &ui {
+                show_devices(ui, &engine, &inputs);
+                ui.update_status(|s| s.message = message);
+            }
+        }
+        if engine.mic().is_some_and(mic::Mic::is_lost) {
+            let _ = engine.set_mic(None);
+            inputs = mic::list();
+            println!("マイクの接続が切れました");
+            if let Some(ui) = &ui {
+                show_devices(ui, &engine, &inputs);
+                ui.update_status(|s| s.message = "マイクの接続が切れました".into());
+            }
+        }
+
         if note_off_at.is_some_and(|t| Instant::now() >= t) {
             note_off_at = None;
             engine.send(midi::note_off(MIDDLE_C));
@@ -141,6 +172,7 @@ pub fn play(found: FoundPlugin, fresh: bool, gui: bool) -> Result<()> {
             break Err("プラグインの音声処理が失敗しました".into());
         }
         if plugin.access_shared_handler(|s| s.restart_requested.swap(false, Relaxed)) {
+            let mic_id = engine.mic().map(|m| m.id.clone());
             engine.stop(&mut plugin);
             note_off_at = None;
             engine = match Engine::start(&mut plugin) {
@@ -151,8 +183,11 @@ pub fn play(found: FoundPlugin, fresh: bool, gui: bool) -> Result<()> {
                     return Err(e);
                 }
             };
+            inputs = mic::list();
+            let message = mic_id.map(|id| change_mic(&mut engine, &inputs, Some(&id)));
             if let Some(ui) = &ui {
-                show_devices(ui, &engine);
+                show_devices(ui, &engine, &inputs);
+                ui.update_status(|s| s.message = message.unwrap_or_default());
             }
         }
 
@@ -211,10 +246,34 @@ fn request_restart(plugin: &Plugin) {
     plugin.access_shared_handler(|s| s.restart_requested.store(true, Relaxed));
 }
 
-fn show_devices(ui: &Ui, engine: &Engine) {
+/// マイクを切り替え、結果を知らせる文を返す。
+fn change_mic(engine: &mut Engine, inputs: &[mic::Input], id: Option<&str>) -> String {
+    let input = inputs.iter().find(|i| Some(i.id.as_str()) == id);
+    if id.is_some() && !engine.has_input {
+        return "このプラグインには音声入力がありません".into();
+    }
+    if id.is_some() && input.is_none() {
+        return "選んだマイクが見つかりません".into();
+    }
+    match engine.set_mic(input) {
+        Ok(()) => match engine.mic() {
+            Some(mic) => format!("マイクを使っています: {}", mic.name),
+            None => "マイクをオフにしました".into(),
+        },
+        Err(e) => format!("マイクを開けません: {e}"),
+    }
+}
+
+fn show_devices(ui: &Ui, engine: &Engine, inputs: &[mic::Input]) {
     ui.update_status(|s| {
         s.audio = engine.output.clone();
         s.midi = engine.midi_names().to_vec();
+        s.has_input = engine.has_input;
+        s.mics = inputs
+            .iter()
+            .map(|i| (i.id.clone(), i.name.clone()))
+            .collect();
+        s.mic = engine.mic().map(|m| m.id.clone());
     });
 }
 

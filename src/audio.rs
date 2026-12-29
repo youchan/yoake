@@ -5,6 +5,7 @@
 
 use crate::Result;
 use crate::host::{DawHost, Plugin, mark_audio_thread};
+use crate::mic::{self, Mic};
 use crate::midi::{self, Message, QUEUE_LEN};
 use clack_extensions::audio_ports::{AudioPortFlags, AudioPortInfoBuffer, PluginAudioPorts};
 use clack_extensions::note_ports::{NoteDialects, NotePortInfoBuffer, PluginNotePorts};
@@ -13,7 +14,7 @@ use clack_host::events::{EventFlags, Match};
 use clack_host::prelude::*;
 use clack_host::process::PluginAudioProcessor;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{BufferSize, FromSample, SampleFormat, SizedSample, StreamConfig};
+use cpal::{BufferSize, FromSample, HostId, SampleFormat, SizedSample, StreamConfig};
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
@@ -21,11 +22,14 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 /// プラグインに一度に渡す最大サンプル数。デバイスの要求がこれより大きければ分割する。
 pub const MAX_BLOCK: usize = 1024;
 const WANTED_DEVICE_BLOCK: u32 = 256;
+/// 音のスレッドがまだ受け取っていないマイクの切り替えを、いくつまで溜めるか。
+const MIC_CHANGES: usize = 8;
 
 /// 音のスレッドからメインスレッドへ見せる情報。
 #[derive(Default)]
 pub struct Meter {
     peak: AtomicU32,
+    mic_peak: AtomicU32,
     pub failed: AtomicBool,
 }
 
@@ -33,6 +37,11 @@ impl Meter {
     /// 前回呼んでからの最大音量 (1.0が上限)。
     pub fn take_peak(&self) -> f32 {
         f32::from_bits(self.peak.swap(0, Relaxed))
+    }
+
+    /// 前回呼んでからのマイクの最大音量。
+    pub fn take_mic_peak(&self) -> f32 {
+        f32::from_bits(self.mic_peak.swap(0, Relaxed))
     }
 }
 
@@ -120,6 +129,15 @@ pub struct Processor {
     main_output: usize,
     steady_time: u64,
     meter: Arc<Meter>,
+    mic: Option<mic::Reader>,
+    mic_slot: Option<MicSlot>,
+}
+
+/// マイクの差し替えの、音のスレッド側。
+struct MicSlot {
+    new: Consumer<Option<mic::Reader>>,
+    /// 使い終わったものは、メモリの解放のためにメインスレッドへ返す。
+    old: Producer<Option<mic::Reader>>,
 }
 
 impl Processor {
@@ -149,6 +167,8 @@ impl Processor {
             queues,
             steady_time: 0,
             meter,
+            mic: None,
+            mic_slot: None,
             plugin: plugin.activate(|_, _| (), config)?.into(),
         })
     }
@@ -157,6 +177,10 @@ impl Processor {
     pub fn process<S: FromSample<f32> + Copy>(&mut self, data: &mut [S], channels: usize) {
         mark_audio_thread();
         self.collect_events();
+        self.change_mic();
+        if let Some(mic) = &mut self.mic {
+            mic.begin(data.len() / channels);
+        }
         for chunk in data.chunks_mut(MAX_BLOCK * channels) {
             let frames = chunk.len() / channels;
             let ok = self.run_plugin(frames);
@@ -183,11 +207,36 @@ impl Processor {
         }
     }
 
-    fn run_plugin(&mut self, frames: usize) -> bool {
-        // 今は音声入力を無音で渡す。録音やボコーダー用のマイク入力はここに入れる。
+    fn change_mic(&mut self) {
+        let Some(slot) = &mut self.mic_slot else {
+            return;
+        };
+        while !slot.old.is_full()
+            && let Ok(new) = slot.new.pop()
+        {
+            let _ = slot.old.push(std::mem::replace(&mut self.mic, new));
+        }
+    }
+
+    /// マイクの音を、最初の入力ポートの左だけに入れる。残りは無音。
+    ///
+    /// VIBE FM VSTでは左が IN 1 (声)、右が IN 2 (外からのキャリア) になる。
+    fn fill_inputs(&mut self, frames: usize) {
         for buffer in &mut self.inputs {
             buffer.fill(0.0);
         }
+        if let Some(mic) = &mut self.mic
+            && let Some(left) = self.inputs.first_mut().and_then(|p| p.get_mut(..frames))
+        {
+            let peak = mic.read(left);
+            // 0以上のf32は、ビット列のままでも大小が保たれる
+            self.meter.mic_peak.fetch_max(peak.to_bits(), Relaxed);
+        }
+    }
+
+    fn run_plugin(&mut self, frames: usize) -> bool {
+        self.fill_inputs(frames);
+        let silent = self.mic.is_none();
         let inputs = self
             .input_ports
             .with_input_buffers(self.inputs.iter_mut().map(|port| AudioPortBuffer {
@@ -195,7 +244,7 @@ impl Processor {
                 channels: AudioPortBufferType::f32_input_only(
                     port.chunks_exact_mut(MAX_BLOCK).map(|c| InputChannel {
                         buffer: &mut c[..frames],
-                        is_constant: true,
+                        is_constant: silent,
                     }),
                 ),
             }));
@@ -283,6 +332,12 @@ pub struct Engine {
     stream: cpal::Stream,
     midi: midi::Inputs,
     keys: Producer<Message>,
+    mic: Option<Mic>,
+    new_mic: Producer<Option<mic::Reader>>,
+    old_mic: Consumer<Option<mic::Reader>>,
+    sample_rate: u32,
+    /// プラグインが音声入力を持つか。
+    pub has_input: bool,
     pub meter: Arc<Meter>,
     /// 音声出力の説明。
     pub output: String,
@@ -290,7 +345,7 @@ pub struct Engine {
 
 impl Engine {
     pub fn start(plugin: &mut Plugin) -> Result<Self> {
-        let device = cpal::default_host()
+        let device = cpal::host_from_id(HostId::Alsa)?
             .default_output_device()
             .ok_or("音声出力デバイスが見つかりません")?;
         let default = device.default_output_config()?;
@@ -322,7 +377,11 @@ impl Engine {
         let (keys, own_queue) = RingBuffer::new(QUEUE_LEN);
         let (midi, mut queues) = midi::open_all();
         queues.push(own_queue);
-        let processor = Processor::activate(plugin, config.sample_rate, queues, meter.clone())?;
+        let mut processor = Processor::activate(plugin, config.sample_rate, queues, meter.clone())?;
+        let (new_mic, new) = RingBuffer::new(MIC_CHANGES);
+        let (old, old_mic) = RingBuffer::new(MIC_CHANGES);
+        processor.mic_slot = Some(MicSlot { new, old });
+        let has_input = processor.inputs.first().is_some_and(|p| !p.is_empty());
         let stream = match format {
             SampleFormat::F32 => build::<f32>(device, config, processor),
             SampleFormat::F64 => build::<f64>(device, config, processor),
@@ -337,6 +396,11 @@ impl Engine {
             stream,
             midi,
             keys,
+            mic: None,
+            new_mic,
+            old_mic,
+            sample_rate: config.sample_rate,
+            has_input,
             meter,
             output: format!(
                 "{device} ({} Hz, {} ch)",
@@ -351,6 +415,27 @@ impl Engine {
 
     pub fn send(&mut self, message: Message) {
         let _ = self.keys.push(message);
+    }
+
+    /// 使うマイクを変える。`None` なら使わない。開けなければマイクなしになる。
+    pub fn set_mic(&mut self, input: Option<&mic::Input>) -> Result<()> {
+        while self.old_mic.pop().is_ok() {}
+        self.mic = None;
+        let opened = input.map(|i| Mic::open(i, self.sample_rate)).transpose();
+        let (mic, reader, result) = match opened {
+            Ok(Some((mic, reader))) => (Some(mic), Some(reader), Ok(())),
+            Ok(None) => (None, None, Ok(())),
+            Err(e) => (None, None, Err(e)),
+        };
+        if self.new_mic.push(reader).is_err() {
+            return Err("音声出力が止まっているため、マイクを切り替えられません".into());
+        }
+        self.mic = mic;
+        result
+    }
+
+    pub fn mic(&self) -> Option<&Mic> {
+        self.mic.as_ref()
     }
 
     /// 音を止め、プラグインを無効化する。

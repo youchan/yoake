@@ -3,6 +3,7 @@
 mod audio;
 mod discovery;
 mod host;
+mod mic;
 mod midi;
 mod render;
 mod session;
